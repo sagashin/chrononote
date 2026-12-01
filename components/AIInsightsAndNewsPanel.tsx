@@ -30,6 +30,7 @@ interface AIInsightsAndNewsPanelProps {
   hasFetchedLiveAI: boolean;
   onRefreshInsights: (focusTopic?: string) => void;
   onSelectTopicFilter: (topic: string) => void;
+  onOpenApiKeySettings?: () => void;
 }
 
 export default function AIInsightsAndNewsPanel({
@@ -44,6 +45,7 @@ export default function AIInsightsAndNewsPanel({
   hasFetchedLiveAI,
   onRefreshInsights,
   onSelectTopicFilter,
+  onOpenApiKeySettings,
 }: AIInsightsAndNewsPanelProps) {
   const [selectedNewsTopic, setSelectedNewsTopic] = useState<string>('ALL');
 
@@ -77,20 +79,31 @@ export default function AIInsightsAndNewsPanel({
       {insightsError && (
         <div
           role="alert"
-          className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-xs text-rose-300 space-y-2"
+          className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-xs text-rose-700 dark:text-rose-300 space-y-2"
         >
-          <div className="flex items-center gap-2 font-semibold text-rose-400">
+          <div className="flex items-center gap-2 font-semibold text-rose-600 dark:text-rose-400">
             <AlertCircle className="w-4 h-4 shrink-0" />
             <span>AIインサイト・検索グラウンディング取得エラー</span>
           </div>
           <p className="leading-relaxed">{insightsError}</p>
-          <button
-            type="button"
-            onClick={() => onRefreshInsights()}
-            className="px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 font-medium transition-colors cursor-pointer"
-          >
-            再試行する
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onRefreshInsights()}
+              className="px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-700 dark:text-rose-200 font-medium transition-colors cursor-pointer"
+            >
+              再試行する
+            </button>
+            {onOpenApiKeySettings && (
+              <button
+                type="button"
+                onClick={onOpenApiKeySettings}
+                className="px-3 py-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 text-sky-700 dark:text-sky-300 font-medium transition-colors cursor-pointer"
+              >
+                APIキーを設定
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -214,7 +227,7 @@ export default function AIInsightsAndNewsPanel({
                     onSelectTopicFilter(tag);
                     onRefreshInsights(tag);
                   }}
-                  className="px-2.5 py-1 rounded-md bg-slate-100 dark:bg-slate-800/80 hover:bg-sky-500/20 hover:text-sky-300 disabled:opacity-50 text-xs text-slate-700 dark:text-slate-300 transition-colors font-mono tabular-nums cursor-pointer"
+                  className="px-2.5 py-1 rounded-md bg-slate-100 dark:bg-slate-800/80 hover:bg-sky-500/20 hover:text-sky-700 dark:hover:text-sky-300 disabled:opacity-50 text-xs text-slate-700 dark:text-slate-300 transition-colors font-mono tabular-nums cursor-pointer"
                 >
                   #{tag} · {count}
                 </button>

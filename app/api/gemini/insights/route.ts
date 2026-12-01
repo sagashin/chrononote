@@ -7,6 +7,7 @@ import {
   AIInsightSummary,
   DEFAULT_GEMINI_MODEL,
   getCurrentJSTDateParts,
+  sanitizeNoteEntries,
 } from '@/lib/chrononote-data';
 
 const VALID_CATEGORIES: CategoryId[] = [
@@ -19,10 +20,32 @@ const VALID_CATEGORIES: CategoryId[] = [
   'その他',
 ];
 
+async function generateWithModelFallback(
+  ai: GoogleGenAI,
+  candidateModels: string[],
+  params: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'>
+) {
+  let lastError: unknown;
+  for (const modelName of candidateModels) {
+    try {
+      return await ai.models.generateContent({
+        model: modelName,
+        ...params,
+      });
+    } catch (err) {
+      lastError = err;
+      console.warn(`Insights API with model ${modelName} failed, trying fallback:`, err);
+    }
+  }
+  throw lastError instanceof Error
+    ? lastError
+    : new Error('All candidate Gemini models failed.');
+}
+
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
-    const notes: NoteEntry[] = Array.isArray(body?.notes) ? body.notes : [];
+    const notes: NoteEntry[] = sanitizeNoteEntries(body?.notes);
     const focusTopic: string =
       typeof body?.focusTopic === 'string' ? body.focusTopic.trim() : '';
 
@@ -33,14 +56,20 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    const headerKey = req.headers.get('x-gemini-api-key')?.trim() || '';
+    const envKey =
+      process.env.GEMINI_API_KEY &&
+      process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
+        ? process.env.GEMINI_API_KEY
+        : '';
+    const apiKey = headerKey || envKey;
+    if (!apiKey) {
       return NextResponse.json(
         {
           error:
-            'GEMINI_API_KEY が設定されていません。Settings > Secrets パネルで API キーを確認してください。',
+            'GEMINI_API_KEY が設定されていません。画面上部の「APIキー」ボタンから設定するか、サーバー環境変数（.env.local / Vercel）を確認してください。',
         },
-        {status: 500}
+        {status: 400}
       );
     }
 
@@ -53,7 +82,10 @@ export async function POST(req: NextRequest) {
       },
     });
 
-    const modelName = process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
+    const primaryModel = process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
+    const candidateModels = Array.from(
+      new Set([primaryModel, 'gemini-3.5-flash', 'gemini-3.5-flash-lite'])
+    );
 
     const recentNotesSample = notes
       .slice(0, 25)
@@ -90,8 +122,7 @@ export async function POST(req: NextRequest) {
       (topTags.length > 0 ? topTags.join('、') : topCategories.join('、'));
 
     // 1. Call Gemini for Personal Interest Trend Analysis (Structured JSON)
-    const insightsPromise = ai.models.generateContent({
-      model: modelName,
+    const insightsPromise = generateWithModelFallback(ai, candidateModels, {
       contents: `以下はユーザーが実際に記録・保存しているパーソナルメモの一覧（最新順）です。
 ${focusTopic ? `特に「${focusTopic}」に関する関心も含めて、` : ''}現在保存されているメモの内容・日付・タグ・分野の傾向を深く分析し、ユーザーの「最近の関心トレンド要約」「主要3テーマ」「具体的なネクストアクション提案」をJSON形式で出力してください。
 
@@ -151,8 +182,7 @@ ${recentNotesSample}`,
     });
 
     // 2. Call Gemini with Google Search Grounding for Real Web News related to the user's notes
-    const groundedNewsPromise = ai.models.generateContent({
-      model: modelName,
+    const groundedNewsPromise = generateWithModelFallback(ai, candidateModels, {
       contents: `ユーザーの保存メモから抽出された関心トピック「${queryTopic}」および以下のメモ内容に関連する最新のWebニュース・技術動向・トレンド記事をGoogle検索で調べ、実際の最新ニュース4件と全体要約を日本語で出力してください。
 
 【ユーザーの最近のメモ抜粋】
@@ -181,120 +211,159 @@ ${notes
       },
     });
 
-    const [insightsRes, newsRes] = await Promise.all([
+    const [insightsSettled, newsSettled] = await Promise.allSettled([
       insightsPromise,
       groundedNewsPromise,
     ]);
 
-    // Parse Insights
-    const insightsRaw = insightsRes.text?.trim() || '{}';
-    const parsedInsights = JSON.parse(insightsRaw);
-    const updatedAt = getCurrentJSTDateParts().fullDateTime;
+    if (
+      insightsSettled.status === 'rejected' &&
+      newsSettled.status === 'rejected'
+    ) {
+      const reason = insightsSettled.reason ?? newsSettled.reason;
+      throw reason instanceof Error
+        ? reason
+        : new Error('AIトレンド分析とWebニュース検索の両方に失敗しました。');
+    }
 
-    const insights: AIInsightSummary = {
+    const updatedAt = getCurrentJSTDateParts().fullDateTime;
+    const partialWarnings: string[] = [];
+
+    // Parse Insights (defensively)
+    let insights: AIInsightSummary = {
       updatedAt,
-      headline:
-        parsedInsights.headline ||
-        `「${queryTopic}」を中心に知的好奇心と実践アクションが連動`,
+      headline: `「${queryTopic}」を中心に知的好奇心と実践アクションが連動`,
       overview:
-        parsedInsights.overview ||
         '保存されたメモから、日々の業務推進・学習インプット・生活習慣の改善が相互に関連しながら記録されています。',
-      keyThemes: Array.isArray(parsedInsights.keyThemes)
-        ? parsedInsights.keyThemes.slice(0, 3).map((t: Record<string, string>) => ({
-            topic: String(t.topic || '注目テーマ'),
-            category: VALID_CATEGORIES.includes(t.category as CategoryId)
-              ? (t.category as CategoryId)
-              : '仕事',
-            momentum: String(t.momentum || '注目'),
-            description: String(t.description || ''),
-          }))
-        : [],
+      keyThemes: [],
       actionSuggestion:
-        parsedInsights.actionSuggestion ||
         '直近のメモで挙げた課題やアイデアから1つを選び、週末に15分の小さな検証タスクとしてスケジュール化してみましょう。',
     };
 
-    // Extract Grounding Chunks (real URLs from Google Search Grounding)
-    const groundingLinks: {title: string; uri: string}[] = [];
-    const chunks =
-      newsRes.candidates?.[0]?.groundingMetadata?.groundingChunks;
-    if (Array.isArray(chunks)) {
-      for (const chunk of chunks) {
-        if (chunk.web?.uri && chunk.web?.title) {
-          groundingLinks.push({
-            title: chunk.web.title,
-            uri: chunk.web.uri,
-          });
-        }
+    if (insightsSettled.status === 'fulfilled') {
+      const insightsRaw = insightsSettled.value.text?.trim() || '{}';
+      try {
+        const insightsJsonCandidate =
+          insightsRaw.match(/```(?:json)?\s*([\s\S]*?)```/i)?.[1]?.trim() ||
+          insightsRaw;
+        const parsedInsights = JSON.parse(insightsJsonCandidate);
+        insights = {
+          updatedAt,
+          headline:
+            parsedInsights.headline || insights.headline,
+          overview:
+            parsedInsights.overview || insights.overview,
+          keyThemes: Array.isArray(parsedInsights.keyThemes)
+            ? parsedInsights.keyThemes
+                .slice(0, 3)
+                .map((t: Record<string, string>) => ({
+                  topic: String(t.topic || '注目テーマ'),
+                  category: VALID_CATEGORIES.includes(t.category as CategoryId)
+                    ? (t.category as CategoryId)
+                    : '仕事',
+                  momentum: String(t.momentum || '注目'),
+                  description: String(t.description || ''),
+                }))
+            : [],
+          actionSuggestion:
+            parsedInsights.actionSuggestion || insights.actionSuggestion,
+        };
+      } catch (parseErr) {
+        console.warn('Failed to parse insights JSON, using fallback summary:', parseErr);
+        partialWarnings.push('トレンド要約のJSON解析に失敗したためデフォルト要約を表示しています。');
       }
+    } else {
+      console.warn('Insights generation failed:', insightsSettled.reason);
+      partialWarnings.push('トレンド要約の生成に一部失敗しました。');
     }
 
-    // Parse Grounded News Text (2-stage parsing: prioritize ```json ... ``` fenced block, then fallback to {[\s\S]*})
-    const rawNewsText = newsRes.text?.trim() || '';
+    // Extract Grounding Chunks & Parse Grounded News Text
+    const groundingLinks: {title: string; uri: string}[] = [];
+    const seenUris = new Set<string>();
     let groundedSummaryText = '';
     let parsedNewsList: RelatedNewsItem[] = [];
 
-    try {
-      const codeBlockMatch = rawNewsText.match(/```(?:json)?\s*([\s\S]*?)```/i);
-      const rawJsonCandidate = codeBlockMatch
-        ? codeBlockMatch[1].trim()
-        : rawNewsText.match(/\{[\s\S]*\}/)?.[0] || '';
-
-      if (rawJsonCandidate) {
-        const newsObj = JSON.parse(rawJsonCandidate);
-        if (typeof newsObj.groundedSummary === 'string') {
-          groundedSummaryText = newsObj.groundedSummary;
-        }
-        if (Array.isArray(newsObj.newsItems)) {
-          parsedNewsList = newsObj.newsItems
-            .slice(0, 5)
-            .map((item: Record<string, string>, idx: number) => {
-              const matchedGrounding = groundingLinks[idx];
-              const cat = VALID_CATEGORIES.includes(item.category as CategoryId)
-                ? (item.category as CategoryId)
-                : '学習';
-              const rawUrl =
-                typeof item.url === 'string' && /^https?:\/\//i.test(item.url)
-                  ? item.url
-                  : matchedGrounding?.uri;
-              return {
-                id: `grounded-news-${Date.now()}-${idx}`,
-                title: String(
-                  item.title || matchedGrounding?.title || '最新トレンド記事'
-                ),
-                summary: String(item.summary || ''),
-                relatedTopic: String(item.relatedTopic || queryTopic),
-                category: cat,
-                sourceName: String(
-                  item.sourceName ||
-                    matchedGrounding?.title ||
-                    'Google Search Grounding'
-                ),
-                publishedAt: String(
-                  item.publishedAt || updatedAt.slice(0, 10)
-                ),
-                url: rawUrl,
-              };
-            });
+    if (newsSettled.status === 'fulfilled') {
+      const newsRes = newsSettled.value;
+      const chunks =
+        newsRes.candidates?.[0]?.groundingMetadata?.groundingChunks;
+      if (Array.isArray(chunks)) {
+        for (const chunk of chunks) {
+          const uri = chunk.web?.uri;
+          const title = chunk.web?.title;
+          if (uri && title && !seenUris.has(uri)) {
+            seenUris.add(uri);
+            groundingLinks.push({title, uri});
+          }
         }
       }
-    } catch {
-      // If Gemini with googleSearch returned free-form markdown instead of JSON
-      groundedSummaryText = rawNewsText;
-    }
 
-    // If parsedNewsList is empty (e.g. free-form markdown response), construct news items from groundingLinks
-    if (parsedNewsList.length === 0 && groundingLinks.length > 0) {
-      parsedNewsList = groundingLinks.slice(0, 4).map((link, idx) => ({
-        id: `grounded-chunk-${Date.now()}-${idx}`,
-        title: link.title,
-        summary: `あなたの関心トピック「${queryTopic}」に関連してGoogle検索グラウンディングで検出された最新Web情報です。`,
-        relatedTopic: queryTopic,
-        category: (topCategories[0] as CategoryId) || '学習',
-        sourceName: 'Google Web Search',
-        publishedAt: updatedAt.slice(0, 10),
-        url: link.uri,
-      }));
+      const rawNewsText = newsRes.text?.trim() || '';
+      try {
+        const codeBlockMatch = rawNewsText.match(/```(?:json)?\s*([\s\S]*?)```/i);
+        const rawJsonCandidate = codeBlockMatch
+          ? codeBlockMatch[1].trim()
+          : rawNewsText.match(/\{[\s\S]*\}/)?.[0] || '';
+
+        if (rawJsonCandidate) {
+          const newsObj = JSON.parse(rawJsonCandidate);
+          if (typeof newsObj.groundedSummary === 'string') {
+            groundedSummaryText = newsObj.groundedSummary;
+          }
+          if (Array.isArray(newsObj.newsItems)) {
+            parsedNewsList = newsObj.newsItems
+              .slice(0, 5)
+              .map((item: Record<string, string>, idx: number) => {
+                const matchedGrounding = groundingLinks[idx];
+                const cat = VALID_CATEGORIES.includes(item.category as CategoryId)
+                  ? (item.category as CategoryId)
+                  : '学習';
+                const rawUrl =
+                  typeof item.url === 'string' && /^https?:\/\//i.test(item.url)
+                    ? item.url
+                    : matchedGrounding?.uri;
+                return {
+                  id: `grounded-news-${Date.now()}-${idx}`,
+                  title: String(
+                    item.title || matchedGrounding?.title || '最新トレンド記事'
+                  ),
+                  summary: String(item.summary || ''),
+                  relatedTopic: String(item.relatedTopic || queryTopic),
+                  category: cat,
+                  sourceName: String(
+                    item.sourceName ||
+                      matchedGrounding?.title ||
+                      'Google Search Grounding'
+                  ),
+                  publishedAt: String(
+                    item.publishedAt || updatedAt.slice(0, 10)
+                  ),
+                  url: rawUrl,
+                };
+              });
+          }
+        }
+      } catch {
+        // If Gemini with googleSearch returned free-form markdown instead of JSON
+        groundedSummaryText = rawNewsText;
+      }
+
+      // If parsedNewsList is empty (e.g. free-form markdown response), construct news items from groundingLinks
+      if (parsedNewsList.length === 0 && groundingLinks.length > 0) {
+        parsedNewsList = groundingLinks.slice(0, 4).map((link, idx) => ({
+          id: `grounded-chunk-${Date.now()}-${idx}`,
+          title: link.title,
+          summary: `あなたの関心トピック「${queryTopic}」に関連してGoogle検索グラウンディングで検出された最新Web情報です。`,
+          relatedTopic: queryTopic,
+          category: (topCategories[0] as CategoryId) || '学習',
+          sourceName: 'Google Web Search',
+          publishedAt: updatedAt.slice(0, 10),
+          url: link.uri,
+        }));
+      }
+    } else {
+      console.warn('Grounded news generation failed:', newsSettled.reason);
+      partialWarnings.push('Google検索ニュースの取得に一部失敗しました。');
     }
 
     return NextResponse.json({
@@ -304,6 +373,9 @@ ${notes
       groundedSummaryText,
       queryTopic,
       source: 'gemini-google-search',
+      ...(partialWarnings.length > 0
+        ? {partialWarning: partialWarnings.join(' ')}
+        : {}),
     });
   } catch (error: unknown) {
     console.error('Gemini Insights & Search Grounding error:', error);

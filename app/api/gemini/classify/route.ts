@@ -24,7 +24,15 @@ export async function POST(req: NextRequest) {
 
     const fallback = inferCategoryAndTagsLocal(rawInputText);
 
-    if (!process.env.GEMINI_API_KEY || process.env.GEMINI_API_KEY === 'MY_GEMINI_API_KEY') {
+    const headerKey = req.headers.get('x-gemini-api-key')?.trim() || '';
+    const envKey =
+      process.env.GEMINI_API_KEY &&
+      process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
+        ? process.env.GEMINI_API_KEY
+        : '';
+    const apiKey = headerKey || envKey;
+
+    if (!apiKey) {
       return NextResponse.json({
         ...fallback,
         source: 'local-heuristic',
@@ -32,7 +40,7 @@ export async function POST(req: NextRequest) {
     }
 
     const ai = new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
+      apiKey,
       httpOptions: {
         headers: {
           'User-Agent': 'aistudio-build',
@@ -88,7 +96,9 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({...fallback, source: 'fallback'});
     }
 
-    const parsed = JSON.parse(rawText);
+    const jsonCandidate =
+      rawText.match(/```(?:json)?\s*([\s\S]*?)```/i)?.[1]?.trim() || rawText;
+    const parsed = JSON.parse(jsonCandidate);
     const validCategories = ['仕事', 'アイデア', '買い物', '健康', '学習', '趣味', 'その他'];
     const category = validCategories.includes(parsed.category)
       ? parsed.category

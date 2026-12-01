@@ -208,6 +208,11 @@ export default function AnalyticsDashboard({
                 <Layers className="w-4 h-4 text-sky-400" />
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                   分野別（カテゴリ）記録分布
+                  {selectedYearMonth !== 'ALL' && (
+                    <span className="ml-1.5 text-xs font-mono font-normal text-sky-600 dark:text-sky-400">
+                      ({selectedYearMonth})
+                    </span>
+                  )}
                 </h3>
               </div>
               <span className="text-xs text-slate-500 dark:text-slate-400">

@@ -1,6 +1,13 @@
 'use client';
 
-import React, {useState, useEffect, useMemo, useRef, useCallback} from 'react';
+import React, {
+  useState,
+  useEffect,
+  useMemo,
+  useRef,
+  useCallback,
+  useSyncExternalStore,
+} from 'react';
 import {
   Send,
   Sparkles,
@@ -11,6 +18,7 @@ import {
   Mic,
   Square,
   AlertCircle,
+  X,
 } from 'lucide-react';
 import {
   CATEGORIES,
@@ -78,6 +86,17 @@ const SAMPLE_PROMPTS = [
   'デスク用の間接照明ライトバーと深煎りカフェインレスコーヒー豆をAmazonで注文する',
 ];
 
+const emptySubscribe = () => () => {};
+const getSpeechSupportClientSnapshot = () => {
+  if (typeof window === 'undefined') return true;
+  const win = window as unknown as {
+    SpeechRecognition?: unknown;
+    webkitSpeechRecognition?: unknown;
+  };
+  return Boolean(win.SpeechRecognition || win.webkitSpeechRecognition);
+};
+const getSpeechSupportServerSnapshot = () => true;
+
 export default function QuickCaptureBar({
   onAddNote,
   inputRef,
@@ -87,7 +106,11 @@ export default function QuickCaptureBar({
   const [interimTranscript, setInterimTranscript] = useState('');
   const [isListening, setIsListening] = useState(false);
   const [speechError, setSpeechError] = useState<string | null>(null);
-  const [isSpeechSupported, setIsSpeechSupported] = useState(true);
+  const isSpeechSupported = useSyncExternalStore(
+    emptySubscribe,
+    getSpeechSupportClientSnapshot,
+    getSpeechSupportServerSnapshot
+  );
 
   const [manualCategory, setManualCategory] = useState<CategoryId | null>(null);
   const [customTagInput, setCustomTagInput] = useState('');
@@ -105,17 +128,8 @@ export default function QuickCaptureBar({
     return () => clearInterval(timer);
   }, []);
 
-  // Check Web Speech API support on mount
+  // Stop active voice recognition on unmount
   useEffect(() => {
-    if (typeof window !== 'undefined') {
-      const win = window as unknown as {
-        SpeechRecognition?: new () => SpeechRecognitionInstance;
-        webkitSpeechRecognition?: new () => SpeechRecognitionInstance;
-      };
-      if (!win.SpeechRecognition && !win.webkitSpeechRecognition) {
-        setIsSpeechSupported(false);
-      }
-    }
     return () => {
       if (recognitionRef.current) {
         try {
@@ -157,7 +171,6 @@ export default function QuickCaptureBar({
       win.SpeechRecognition || win.webkitSpeechRecognition;
 
     if (!SpeechRecognitionClass) {
-      setIsSpeechSupported(false);
       setSpeechError(
         'お使いのブラウザは音声入力（Web Speech API）に対応していません。ChromeまたはEdge等でお試しください。'
       );
@@ -242,17 +255,25 @@ export default function QuickCaptureBar({
 
   const handleSubmit = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    const finalContentToSave = combinedText.trim();
+    const finalContentToSave = combinedText.trim().slice(0, MAX_NOTE_LENGTH);
     if (!finalContentToSave) return;
 
     if (isListening) {
       stopListening();
     }
 
+    const pendingCustomTag = customTagInput.trim().replace(/^[#＃]/, '');
+    const tagsToSubmit = Array.from(
+      new Set([
+        ...mergedTags,
+        ...(pendingCustomTag ? [pendingCustomTag] : []),
+      ])
+    ).slice(0, 6);
+
     onAddNote({
       content: finalContentToSave,
       category: activeCategory,
-      tags: mergedTags.length > 0 ? mergedTags : ['クイックメモ'],
+      tags: tagsToSubmit.length > 0 ? tagsToSubmit : ['クイックメモ'],
       aiNote: inferred.aiNote,
       manualCategoryOverride: manualCategory !== null,
     });
@@ -323,16 +344,16 @@ export default function QuickCaptureBar({
       {speechError && (
         <div
           role="alert"
-          className="mb-3 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-300 flex items-center justify-between gap-2"
+          className="mb-3 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-700 dark:text-rose-300 flex items-center justify-between gap-2"
         >
           <div className="flex items-center gap-2">
-            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+            <AlertCircle className="w-4 h-4 text-rose-500 dark:text-rose-400 shrink-0" />
             <span>{speechError}</span>
           </div>
           <button
             type="button"
             onClick={() => setSpeechError(null)}
-            className="text-xs text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 whitespace-nowrap cursor-pointer"
+            className="text-xs text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 whitespace-nowrap cursor-pointer"
           >
             閉じる
           </button>
@@ -475,9 +496,34 @@ export default function QuickCaptureBar({
             <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 flex-wrap">
               <Tag className="w-3.5 h-3.5 text-slate-400 shrink-0" />
               {combinedText.trim() || extraTags.length > 0 ? (
-                <span className="text-slate-700 dark:text-slate-300">
-                  {mergedTags.map((t) => `#${t}`).join(' · ')}
-                </span>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {inferred.tags.length > 0 && (
+                    <span className="text-slate-700 dark:text-slate-300">
+                      {inferred.tags
+                        .filter((t) => !extraTags.includes(t))
+                        .map((t) => `#${t}`)
+                        .join(' · ')}
+                    </span>
+                  )}
+                  {extraTags.map((tag) => (
+                    <span
+                      key={tag}
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-700 dark:text-sky-300"
+                    >
+                      <span>#{tag}</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExtraTags((prev) => prev.filter((t) => t !== tag))
+                        }
+                        className="text-sky-600/80 dark:text-sky-400/80 hover:text-rose-500 cursor-pointer"
+                        aria-label={`カスタムタグ ${tag} を削除`}
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
               ) : (
                 <span>入力すると関連タグを自動抽出します</span>
               )}
@@ -490,6 +536,19 @@ export default function QuickCaptureBar({
                 aria-label="カスタムタグを追加"
                 className="w-36 sm:w-28 px-2 py-1 text-base sm:text-xs rounded border border-slate-200 dark:border-slate-800 bg-transparent text-slate-800 dark:text-slate-200 placeholder:text-slate-400 focus:outline-none focus:border-sky-500"
               />
+              {combinedText.length > 0 && (
+                <span
+                  className={`font-mono tabular-nums text-[11px] ${
+                    combinedText.length >= MAX_NOTE_LENGTH
+                      ? 'text-rose-600 dark:text-rose-400 font-semibold'
+                      : combinedText.length >= MAX_NOTE_LENGTH * 0.9
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'text-slate-400 dark:text-slate-500'
+                  }`}
+                >
+                  {combinedText.length} / {MAX_NOTE_LENGTH}
+                </span>
+              )}
             </div>
 
             {/* Primary Submit Action */}

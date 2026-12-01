@@ -11,6 +11,10 @@ import {
   CheckCircle2,
   Upload,
   Trash2,
+  KeyRound,
+  Eye,
+  EyeOff,
+  X,
 } from 'lucide-react';
 import {
   CategoryId,
@@ -32,7 +36,17 @@ import AIInsightsAndNewsPanel from '@/components/AIInsightsAndNewsPanel';
 const STORAGE_KEY_NOTES = 'chrononote_entries_v1';
 const STORAGE_KEY_INSIGHTS = 'chrononote_insights_v1';
 const STORAGE_KEY_NEWS = 'chrononote_news_v1';
+const STORAGE_KEY_GROUNDING = 'chrononote_grounding_v1';
 const STORAGE_KEY_THEME = 'chrononote_theme_v1';
+const STORAGE_KEY_API_KEY = 'chrononote_gemini_api_key_v1';
+
+function safeSetStorage(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch (e) {
+    console.error(`LocalStorage save error (${key}):`, e);
+  }
+}
 
 const EMPTY_INSIGHTS: AIInsightSummary = {
   updatedAt: '未解析',
@@ -73,72 +87,129 @@ export default function ChronoNotePage() {
   const [searchQuery, setSearchQuery] = useState<string>('');
 
   // Async AI states & UI Toast feedback
-  const [isAiClassifying, setIsAiClassifying] = useState(false);
+  const [classifyingCount, setClassifyingCount] = useState(0);
+  const isAiClassifying = classifyingCount > 0;
   const [isRefreshingInsights, setIsRefreshingInsights] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [lastDeletedNote, setLastDeletedNote] = useState<{
+    note: NoteEntry;
+    index: number;
+  } | null>(null);
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
 
+  // User-configured Gemini API key (persisted only in browser localStorage)
+  const [customApiKey, setCustomApiKey] = useState<string>('');
+  const [isApiKeyModalOpen, setIsApiKeyModalOpen] = useState<boolean>(false);
+  const [apiKeyDraft, setApiKeyDraft] = useState<string>('');
+  const [showApiKeyText, setShowApiKeyText] = useState<boolean>(false);
+
   const quickInputRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const showToast = useCallback((msg: string) => {
-    setStatusMessage(msg);
-    setTimeout(() => {
-      setStatusMessage((prev) => (prev === msg ? null : prev));
-    }, 3500);
+  const showToast = useCallback(
+    (msg: string, options?: {preserveUndo?: boolean}) => {
+      if (!options?.preserveUndo) {
+        setLastDeletedNote(null);
+      }
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+      }
+      setStatusMessage(msg);
+      toastTimerRef.current = setTimeout(() => {
+        setStatusMessage(null);
+        setLastDeletedNote(null);
+        toastTimerRef.current = null;
+      }, 4500);
+    },
+    []
+  );
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+      }
+    };
   }, []);
 
-  // Load persisted data from LocalStorage on mount
+  // Load persisted data from LocalStorage on mount (deferred via microtask to satisfy react-hooks/set-state-in-effect)
   useEffect(() => {
-    try {
-      const savedNotes = localStorage.getItem(STORAGE_KEY_NOTES);
-      if (savedNotes !== null) {
-        const parsed = JSON.parse(savedNotes);
-        if (Array.isArray(parsed)) {
-          setNotes(parsed);
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      try {
+        const savedNotes = localStorage.getItem(STORAGE_KEY_NOTES);
+        if (savedNotes !== null) {
+          const parsed = JSON.parse(savedNotes);
+          if (Array.isArray(parsed)) {
+            setNotes(sanitizeNoteEntries(parsed));
+          }
+        }
+
+        const savedInsights = localStorage.getItem(STORAGE_KEY_INSIGHTS);
+        if (savedInsights !== null) {
+          const parsedIns = JSON.parse(savedInsights);
+          if (parsedIns && typeof parsedIns.headline === 'string') {
+            setInsights(parsedIns);
+          }
+        }
+
+        const savedNews = localStorage.getItem(STORAGE_KEY_NEWS);
+        if (savedNews !== null) {
+          const parsedNews = JSON.parse(savedNews);
+          if (Array.isArray(parsedNews)) {
+            setNews(parsedNews);
+          }
+        }
+
+        const savedGrounding = localStorage.getItem(STORAGE_KEY_GROUNDING);
+        if (savedGrounding !== null) {
+          const parsedGrounding = JSON.parse(savedGrounding);
+          if (parsedGrounding && typeof parsedGrounding === 'object') {
+            if (Array.isArray(parsedGrounding.groundingLinks)) {
+              setGroundingLinks(parsedGrounding.groundingLinks);
+            }
+            if (typeof parsedGrounding.groundedSummaryText === 'string') {
+              setGroundedSummaryText(parsedGrounding.groundedSummaryText);
+            }
+            if (typeof parsedGrounding.activeQueryTopic === 'string') {
+              setActiveQueryTopic(parsedGrounding.activeQueryTopic);
+            }
+          }
+        }
+
+        const savedTheme = localStorage.getItem(STORAGE_KEY_THEME);
+        if (savedTheme === 'light') {
+          setIsDarkMode(false);
+          document.documentElement.classList.remove('dark');
+        } else {
+          setIsDarkMode(true);
+          document.documentElement.classList.add('dark');
+        }
+
+        const savedApiKey = localStorage.getItem(STORAGE_KEY_API_KEY);
+        if (savedApiKey && savedApiKey.trim()) {
+          setCustomApiKey(savedApiKey.trim());
+        }
+      } catch (e) {
+        console.error('LocalStorage load error:', e);
+      } finally {
+        if (!cancelled) {
+          setIsHydrated(true);
         }
       }
-
-      const savedInsights = localStorage.getItem(STORAGE_KEY_INSIGHTS);
-      if (savedInsights !== null) {
-        const parsedIns = JSON.parse(savedInsights);
-        if (parsedIns && typeof parsedIns.headline === 'string') {
-          setInsights(parsedIns);
-        }
-      }
-
-      const savedNews = localStorage.getItem(STORAGE_KEY_NEWS);
-      if (savedNews !== null) {
-        const parsedNews = JSON.parse(savedNews);
-        if (Array.isArray(parsedNews)) {
-          setNews(parsedNews);
-        }
-      }
-
-      const savedTheme = localStorage.getItem(STORAGE_KEY_THEME);
-      if (savedTheme === 'light') {
-        setIsDarkMode(false);
-        document.documentElement.classList.remove('dark');
-      } else {
-        setIsDarkMode(true);
-        document.documentElement.classList.add('dark');
-      }
-    } catch (e) {
-      console.error('LocalStorage load error:', e);
-    } finally {
-      setIsHydrated(true);
-    }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Save notes to LocalStorage whenever updated
   useEffect(() => {
     if (!isHydrated) return;
-    try {
-      localStorage.setItem(STORAGE_KEY_NOTES, JSON.stringify(notes));
-    } catch (e) {
-      console.error('LocalStorage save error:', e);
-    }
+    safeSetStorage(STORAGE_KEY_NOTES, JSON.stringify(notes));
   }, [notes, isHydrated]);
 
   // Global keyboard shortcut: Cmd/Ctrl + K to focus Quick Input
@@ -154,6 +225,14 @@ export default function ChronoNotePage() {
     return () => window.removeEventListener('keydown', handleGlobalKeyDown);
   }, []);
 
+  const getGeminiHeaders = useCallback((): Record<string, string> => {
+    const headers: Record<string, string> = {'Content-Type': 'application/json'};
+    if (customApiKey.trim()) {
+      headers['x-gemini-api-key'] = customApiKey.trim();
+    }
+    return headers;
+  }, [customApiKey]);
+
   // Refresh AI Insights & Related News via Gemini API + Google Search Grounding
   const handleRefreshInsights = useCallback(
     async (focusTopic?: string, currentNotesList?: NoteEntry[]) => {
@@ -166,7 +245,7 @@ export default function ChronoNotePage() {
       try {
         const res = await fetch('/api/gemini/insights', {
           method: 'POST',
-          headers: {'Content-Type': 'application/json'},
+          headers: getGeminiHeaders(),
           body: JSON.stringify({
             notes: targetNotes.slice(0, 25),
             focusTopic: focusTopic || '',
@@ -185,29 +264,40 @@ export default function ChronoNotePage() {
 
         if (data.insights) {
           setInsights(data.insights);
-          localStorage.setItem(
-            STORAGE_KEY_INSIGHTS,
-            JSON.stringify(data.insights)
-          );
+          safeSetStorage(STORAGE_KEY_INSIGHTS, JSON.stringify(data.insights));
         }
         if (Array.isArray(data.news) && data.news.length > 0) {
           setNews(data.news);
-          localStorage.setItem(STORAGE_KEY_NEWS, JSON.stringify(data.news));
+          safeSetStorage(STORAGE_KEY_NEWS, JSON.stringify(data.news));
         }
-        if (Array.isArray(data.groundingLinks)) {
-          setGroundingLinks(data.groundingLinks);
-        }
-        if (typeof data.groundedSummaryText === 'string') {
-          setGroundedSummaryText(data.groundedSummaryText);
-        }
-        if (typeof data.queryTopic === 'string') {
-          setActiveQueryTopic(data.queryTopic);
-        }
+        const nextLinks = Array.isArray(data.groundingLinks)
+          ? data.groundingLinks
+          : [];
+        const nextSummary =
+          typeof data.groundedSummaryText === 'string'
+            ? data.groundedSummaryText
+            : '';
+        const nextQueryTopic =
+          typeof data.queryTopic === 'string' ? data.queryTopic : '';
+
+        setGroundingLinks(nextLinks);
+        setGroundedSummaryText(nextSummary);
+        setActiveQueryTopic(nextQueryTopic);
+        safeSetStorage(
+          STORAGE_KEY_GROUNDING,
+          JSON.stringify({
+            groundingLinks: nextLinks,
+            groundedSummaryText: nextSummary,
+            activeQueryTopic: nextQueryTopic,
+          })
+        );
 
         setHasFetchedLiveAI(true);
         showToast(
           focusTopic
             ? `「#${focusTopic}」のAIトレンド要約と最新Webニュースを取得しました`
+            : data.partialWarning
+            ? `一部警告: ${data.partialWarning}`
             : '保存メモをもとにAI関心トレンドと最新Webニュースを更新しました'
         );
       } catch (err) {
@@ -219,8 +309,45 @@ export default function ChronoNotePage() {
         setIsRefreshingInsights(false);
       }
     },
-    [notes, showToast]
+    [notes, showToast, getGeminiHeaders]
   );
+
+  const openApiKeyModal = () => {
+    setApiKeyDraft(customApiKey);
+    setShowApiKeyText(false);
+    setIsApiKeyModalOpen(true);
+  };
+
+  const handleSaveApiKey = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const trimmed = apiKeyDraft.trim();
+    setCustomApiKey(trimmed);
+    if (trimmed) {
+      safeSetStorage(STORAGE_KEY_API_KEY, trimmed);
+      showToast('Gemini APIキーをこのブラウザに保存しました');
+    } else {
+      try {
+        localStorage.removeItem(STORAGE_KEY_API_KEY);
+      } catch {
+        // ignore
+      }
+      showToast('保存済みのAPIキーをクリアしました');
+    }
+    setInsightsError(null);
+    setIsApiKeyModalOpen(false);
+  };
+
+  const handleClearApiKey = () => {
+    setCustomApiKey('');
+    setApiKeyDraft('');
+    try {
+      localStorage.removeItem(STORAGE_KEY_API_KEY);
+    } catch {
+      // ignore
+    }
+    setIsApiKeyModalOpen(false);
+    showToast('保存済みのAPIキーを削除しました');
+  };
 
   // Trigger real Gemini analysis when user clicks the "AIインサイト" tab (only auto-fetch on first click)
   const handleOpenInsightsTab = () => {
@@ -239,10 +366,10 @@ export default function ChronoNotePage() {
     setIsDarkMode(nextDark);
     if (nextDark) {
       document.documentElement.classList.add('dark');
-      localStorage.setItem(STORAGE_KEY_THEME, 'dark');
+      safeSetStorage(STORAGE_KEY_THEME, 'dark');
     } else {
       document.documentElement.classList.remove('dark');
-      localStorage.setItem(STORAGE_KEY_THEME, 'light');
+      safeSetStorage(STORAGE_KEY_THEME, 'light');
     }
   };
 
@@ -266,7 +393,7 @@ export default function ChronoNotePage() {
   }) => {
     const now = new Date();
     const {yearMonth, dateStr, timeStr} = getCurrentJSTDateParts(now);
-    const id = `note-${Date.now()}`;
+    const id = `note-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
     const newEntry: NoteEntry = {
       id,
@@ -287,11 +414,11 @@ export default function ChronoNotePage() {
     showToast(`「${payload.category}」に記録しました (${dateStr} ${timeStr})`);
 
     // 2. Background Gemini AI enrichment
-    setIsAiClassifying(true);
+    setClassifyingCount((c) => c + 1);
     try {
       const res = await fetch('/api/gemini/classify', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers: getGeminiHeaders(),
         body: JSON.stringify({text: payload.content}),
       });
       if (res.ok) {
@@ -299,7 +426,9 @@ export default function ChronoNotePage() {
         if (aiData && !aiData.error) {
           setNotes((prev) =>
             prev.map((item) => {
-              if (item.id !== id) return item;
+              if (item.id !== id || item.content !== payload.content) {
+                return item;
+              }
               const mergedTags = Array.from(
                 new Set([...item.tags, ...(aiData.tags || [])])
               ).slice(0, 5);
@@ -310,7 +439,7 @@ export default function ChronoNotePage() {
                   : aiData.category || item.category,
                 tags: mergedTags,
                 aiNote: aiData.aiNote || item.aiNote,
-                aiProcessed: true,
+                aiProcessed: aiData.source === 'gemini',
               };
             })
           );
@@ -319,13 +448,31 @@ export default function ChronoNotePage() {
     } catch {
       // Fallback already applied
     } finally {
-      setIsAiClassifying(false);
+      setClassifyingCount((c) => Math.max(0, c - 1));
     }
   };
 
   const handleDeleteNote = (id: string) => {
+    const idx = notes.findIndex((n) => n.id === id);
+    if (idx === -1) return;
+    const deleted = notes[idx];
     setNotes((prev) => prev.filter((n) => n.id !== id));
-    showToast('記録を削除しました');
+    setLastDeletedNote({note: deleted, index: idx});
+    showToast('記録を削除しました', {preserveUndo: true});
+  };
+
+  const handleUndoDelete = () => {
+    if (!lastDeletedNote) return;
+    const {note, index} = lastDeletedNote;
+    setNotes((prev) => {
+      if (prev.some((n) => n.id === note.id)) return prev;
+      const next = [...prev];
+      const insertAt = Math.min(index, next.length);
+      next.splice(insertAt, 0, note);
+      return next;
+    });
+    setLastDeletedNote(null);
+    showToast('削除した記録を元に戻しました');
   };
 
   const handleTogglePin = (id: string) => {
@@ -438,12 +585,28 @@ export default function ChronoNotePage() {
         const parsed = JSON.parse(String(event.target?.result || '{}'));
         const rawNotes = Array.isArray(parsed)
           ? parsed
-          : Array.isArray(parsed.notes)
+          : Array.isArray(parsed?.notes)
           ? parsed.notes
           : null;
         const sanitized = sanitizeNoteEntries(rawNotes);
         if (sanitized.length > 0) {
           setNotes(sanitized);
+          if (
+            parsed &&
+            !Array.isArray(parsed) &&
+            parsed.insights &&
+            typeof parsed.insights.headline === 'string'
+          ) {
+            setInsights(parsed.insights);
+            safeSetStorage(
+              STORAGE_KEY_INSIGHTS,
+              JSON.stringify(parsed.insights)
+            );
+          }
+          if (parsed && !Array.isArray(parsed) && Array.isArray(parsed.news)) {
+            setNews(parsed.news);
+            safeSetStorage(STORAGE_KEY_NEWS, JSON.stringify(parsed.news));
+          }
           showToast(`${sanitized.length}件の記録をインポートしました`);
         } else {
           showToast('有効な記録データが見つかりませんでした');
@@ -464,12 +627,17 @@ export default function ChronoNotePage() {
     setGroundedSummaryText('');
     setActiveQueryTopic('');
     setHasFetchedLiveAI(false);
-    localStorage.setItem(STORAGE_KEY_NOTES, JSON.stringify(INITIAL_NOTES));
-    localStorage.setItem(
-      STORAGE_KEY_INSIGHTS,
-      JSON.stringify(INITIAL_INSIGHTS)
+    safeSetStorage(STORAGE_KEY_NOTES, JSON.stringify(INITIAL_NOTES));
+    safeSetStorage(STORAGE_KEY_INSIGHTS, JSON.stringify(INITIAL_INSIGHTS));
+    safeSetStorage(STORAGE_KEY_NEWS, JSON.stringify(INITIAL_NEWS));
+    safeSetStorage(
+      STORAGE_KEY_GROUNDING,
+      JSON.stringify({
+        groundingLinks: [],
+        groundedSummaryText: '',
+        activeQueryTopic: '',
+      })
     );
-    localStorage.setItem(STORAGE_KEY_NEWS, JSON.stringify(INITIAL_NEWS));
     setSelectedCategory('ALL');
     setSelectedYearMonth('ALL');
     setSearchQuery('');
@@ -485,9 +653,17 @@ export default function ChronoNotePage() {
     setGroundedSummaryText('');
     setActiveQueryTopic('');
     setHasFetchedLiveAI(false);
-    localStorage.setItem(STORAGE_KEY_NOTES, JSON.stringify([]));
-    localStorage.setItem(STORAGE_KEY_INSIGHTS, JSON.stringify(EMPTY_INSIGHTS));
-    localStorage.setItem(STORAGE_KEY_NEWS, JSON.stringify([]));
+    safeSetStorage(STORAGE_KEY_NOTES, JSON.stringify([]));
+    safeSetStorage(STORAGE_KEY_INSIGHTS, JSON.stringify(EMPTY_INSIGHTS));
+    safeSetStorage(STORAGE_KEY_NEWS, JSON.stringify([]));
+    safeSetStorage(
+      STORAGE_KEY_GROUNDING,
+      JSON.stringify({
+        groundingLinks: [],
+        groundedSummaryText: '',
+        activeQueryTopic: '',
+      })
+    );
     setSelectedCategory('ALL');
     setSelectedYearMonth('ALL');
     setSearchQuery('');
@@ -653,7 +829,7 @@ export default function ChronoNotePage() {
               </button>
             ) : (
               <div className="flex items-center gap-1.5 bg-slate-100 dark:bg-slate-900 px-2.5 py-1 rounded-lg border border-amber-500/40">
-                <span className="text-xs text-amber-400 whitespace-nowrap">
+                <span className="text-xs text-amber-700 dark:text-amber-400 whitespace-nowrap">
                   初期データに戻しますか？
                 </span>
                 <button
@@ -666,7 +842,7 @@ export default function ChronoNotePage() {
                 <button
                   type="button"
                   onClick={() => setConfirmResetOpen(false)}
-                  className="px-2 py-0.5 text-xs text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 cursor-pointer"
+                  className="px-2 py-0.5 text-xs text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 cursor-pointer"
                 >
                   取消
                 </button>
@@ -687,7 +863,7 @@ export default function ChronoNotePage() {
               </button>
             ) : (
               <div className="flex items-center gap-1.5 bg-slate-100 dark:bg-slate-900 px-2.5 py-1 rounded-lg border border-rose-500/40">
-                <span className="text-xs text-rose-400 whitespace-nowrap">
+                <span className="text-xs text-rose-700 dark:text-rose-400 whitespace-nowrap">
                   全データを削除しますか？
                 </span>
                 <button
@@ -709,6 +885,26 @@ export default function ChronoNotePage() {
 
             <button
               type="button"
+              onClick={openApiKeyModal}
+              className={`px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                customApiKey
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/15'
+                  : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200'
+              }`}
+              title="Gemini APIキー設定"
+            >
+              <KeyRound className="w-3.5 h-3.5 text-sky-500 dark:text-sky-400" />
+              <span>APIキー</span>
+              {customApiKey && (
+                <span
+                  className="w-1.5 h-1.5 rounded-full bg-emerald-500"
+                  aria-label="設定済"
+                />
+              )}
+            </button>
+
+            <button
+              type="button"
               onClick={toggleTheme}
               className="p-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 transition-colors cursor-pointer"
               aria-label="テーマ切り替え"
@@ -727,19 +923,37 @@ export default function ChronoNotePage() {
         {statusMessage && (
           <div
             role="status"
-            className="rounded-lg border border-sky-500/40 bg-sky-500/10 px-4 py-2.5 text-xs sm:text-sm text-sky-300 flex items-center justify-between"
+            className="rounded-lg border border-sky-500/40 bg-sky-500/10 px-4 py-2.5 text-xs sm:text-sm text-sky-700 dark:text-sky-300 flex items-center justify-between gap-3"
           >
             <div className="flex items-center gap-2">
-              <CheckCircle2 className="w-4 h-4 text-sky-400 shrink-0" />
+              <CheckCircle2 className="w-4 h-4 text-sky-500 dark:text-sky-400 shrink-0" />
               <span>{statusMessage}</span>
             </div>
-            <button
-              type="button"
-              onClick={() => setStatusMessage(null)}
-              className="text-xs text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 cursor-pointer"
-            >
-              閉じる
-            </button>
+            <div className="flex items-center gap-3 shrink-0">
+              {lastDeletedNote && (
+                <button
+                  type="button"
+                  onClick={handleUndoDelete}
+                  className="text-xs font-semibold text-sky-600 dark:text-sky-400 hover:underline cursor-pointer"
+                >
+                  元に戻す
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  if (toastTimerRef.current) {
+                    clearTimeout(toastTimerRef.current);
+                    toastTimerRef.current = null;
+                  }
+                  setStatusMessage(null);
+                  setLastDeletedNote(null);
+                }}
+                className="text-xs text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 cursor-pointer"
+              >
+                閉じる
+              </button>
+            </div>
           </div>
         )}
 
@@ -812,6 +1026,7 @@ export default function ChronoNotePage() {
                   hasFetchedLiveAI={hasFetchedLiveAI}
                   onRefreshInsights={(topic) => handleRefreshInsights(topic)}
                   onSelectTopicFilter={(topic) => setSearchQuery(topic)}
+                  onOpenApiKeySettings={openApiKeyModal}
                 />
               </div>
             </div>
@@ -830,6 +1045,123 @@ export default function ChronoNotePage() {
           <span>1秒メモ入力</span>
         </button>
       </div>
+
+      {/* Gemini API Key Settings Modal */}
+      {isApiKeyModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="api-key-modal-title"
+          onClick={() => setIsApiKeyModalOpen(false)}
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xl space-y-4"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-sky-500 dark:text-sky-400" />
+                <h2
+                  id="api-key-modal-title"
+                  className="text-base font-semibold text-slate-900 dark:text-slate-100"
+                >
+                  Gemini APIキー設定
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsApiKeyModalOpen(false)}
+                aria-label="閉じる"
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="text-xs">
+              {customApiKey ? (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 font-medium">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                  この端末にAPIキーが保存されています
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                  未設定（サーバー側の環境変数を使用します）
+                </span>
+              )}
+            </div>
+
+            <form onSubmit={handleSaveApiKey} className="space-y-4">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="gemini-api-key-input"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                >
+                  Gemini APIキー
+                </label>
+                <div className="relative">
+                  <input
+                    id="gemini-api-key-input"
+                    type={showApiKeyText ? 'text' : 'password'}
+                    value={apiKeyDraft}
+                    onChange={(e) => setApiKeyDraft(e.target.value)}
+                    placeholder="Gemini APIキーを入力..."
+                    autoComplete="off"
+                    spellCheck={false}
+                    className="w-full pr-10 pl-3 py-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-base sm:text-sm font-mono text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-sky-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowApiKeyText((v) => !v)}
+                    aria-label={showApiKeyText ? 'キーを隠す' : 'キーを表示'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                  >
+                    {showApiKeyText ? (
+                      <EyeOff className="w-4 h-4" />
+                    ) : (
+                      <Eye className="w-4 h-4" />
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                入力したキーはこのブラウザの <code className="font-mono">localStorage</code> のみに保存され、JSONエクスポートには含まれません。AI分析・自動分類リクエスト時にのみAPIへ送信されます。
+              </p>
+
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <div>
+                  {customApiKey && (
+                    <button
+                      type="button"
+                      onClick={handleClearApiKey}
+                      className="px-3 py-2 rounded-lg text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 cursor-pointer"
+                    >
+                      削除
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setIsApiKeyModalOpen(false)}
+                    className="px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    キャンセル
+                  </button>
+                  <button
+                    type="submit"
+                    className="px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-xs font-semibold text-slate-950 cursor-pointer"
+                  >
+                    保存
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

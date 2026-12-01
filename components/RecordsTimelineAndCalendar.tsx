@@ -69,6 +69,27 @@ export default function RecordsTimelineAndCalendar({
   const [calendarMonth, setCalendarMonth] = useState<string>(
     () => getCurrentJSTDateParts().yearMonth
   );
+  const [prevSelectedYearMonth, setPrevSelectedYearMonth] =
+    useState(selectedYearMonth);
+
+  if (selectedYearMonth !== prevSelectedYearMonth) {
+    setPrevSelectedYearMonth(selectedYearMonth);
+    if (selectedYearMonth !== 'ALL') {
+      setCalendarMonth(selectedYearMonth);
+    }
+    setSelectedCalendarDate(null);
+  }
+
+  const todayDateStr = useMemo(() => getCurrentJSTDateParts().dateStr, []);
+
+  // Month-scoped notes so category filter counts match AnalyticsDashboard
+  const monthScopedNotes = useMemo(
+    () =>
+      selectedYearMonth === 'ALL'
+        ? notes
+        : notes.filter((n) => n.yearMonth === selectedYearMonth),
+    [notes, selectedYearMonth]
+  );
 
   // Available Year-Months (only current JST yearMonth + actual notes' yearMonths)
   const availableYearMonths = useMemo(() => {
@@ -171,12 +192,21 @@ export default function RecordsTimelineAndCalendar({
     const firstDayOfWeek = new Date(year, monthIndex, 1).getDay();
     const daysInMonth = new Date(year, monthIndex + 1, 0).getDate();
 
+    const q = searchQuery.trim().toLowerCase();
     const notesByDate: Record<string, NoteEntry[]> = {};
     for (const n of notes) {
       if (
         n.yearMonth === calendarMonth &&
         (selectedCategory === 'ALL' || n.category === selectedCategory)
       ) {
+        if (q) {
+          const matchesQuery =
+            n.content.toLowerCase().includes(q) ||
+            n.category.toLowerCase().includes(q) ||
+            n.tags.some((t) => t.toLowerCase().includes(q)) ||
+            (n.aiNote || '').toLowerCase().includes(q);
+          if (!matchesQuery) continue;
+        }
         if (!notesByDate[n.dateStr]) notesByDate[n.dateStr] = [];
         notesByDate[n.dateStr].push(n);
       }
@@ -202,7 +232,7 @@ export default function RecordsTimelineAndCalendar({
       });
     }
     return cells;
-  }, [calendarMonth, notes, selectedCategory]);
+  }, [calendarMonth, notes, selectedCategory, searchQuery]);
 
   const handleStartEdit = (note: NoteEntry) => {
     setEditingId(note.id);
@@ -229,7 +259,12 @@ export default function RecordsTimelineAndCalendar({
 
   const handleSaveEdit = (id: string) => {
     if (!editContent.trim()) return;
-    onUpdateNote(id, editContent.trim(), editCategory, editTags);
+    const pendingTag = editTagInput.trim().replace(/^[#＃]/, '');
+    const finalTags = pendingTag && !editTags.includes(pendingTag)
+      ? [...editTags, pendingTag].slice(0, 8)
+      : editTags;
+    onUpdateNote(id, editContent.trim(), editCategory, finalTags);
+    setEditTagInput('');
     setEditingId(null);
   };
 
@@ -349,10 +384,12 @@ export default function RecordsTimelineAndCalendar({
                 : 'bg-slate-100 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-800'
             }`}
           >
-            すべて ({notes.length})
+            すべて ({monthScopedNotes.length})
           </button>
           {CATEGORIES.map((cat) => {
-            const count = notes.filter((n) => n.category === cat.id).length;
+            const count = monthScopedNotes.filter(
+              (n) => n.category === cat.id
+            ).length;
             const active = selectedCategory === cat.id;
             return (
               <button
@@ -472,6 +509,7 @@ export default function RecordsTimelineAndCalendar({
               }
               const hasEntries = cell.entries.length > 0;
               const isSelected = selectedCalendarDate === cell.dateStr;
+              const isToday = cell.dateStr === todayDateStr;
               return (
                 <button
                   key={cell.dateStr}
@@ -487,19 +525,22 @@ export default function RecordsTimelineAndCalendar({
                       : hasEntries
                       ? 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 hover:border-sky-500/50'
                       : 'border-slate-100 dark:border-slate-800/50 bg-transparent hover:bg-slate-100/50 dark:hover:bg-slate-900/40'
-                  }`}
+                  } ${isToday && !isSelected ? 'ring-1 ring-sky-500/50' : ''}`}
                 >
                   <div className="flex items-center justify-between w-full">
                     <span
-                      className={`text-xs font-mono tabular-nums ${
-                        isSelected
-                          ? 'text-sky-400 font-bold'
+                      className={`text-xs font-mono tabular-nums flex items-center gap-1 ${
+                        isSelected || isToday
+                          ? 'text-sky-600 dark:text-sky-400 font-bold'
                           : hasEntries
                           ? 'text-slate-900 dark:text-slate-100 font-semibold'
                           : 'text-slate-400 dark:text-slate-500'
                       }`}
                     >
                       {cell.day}
+                      {isToday && (
+                        <span className="w-1.5 h-1.5 rounded-full bg-sky-500 inline-block" aria-label="今日" />
+                      )}
                     </span>
                     {hasEntries && (
                       <span className="text-[11px] font-mono tabular-nums text-sky-400">
@@ -608,6 +649,15 @@ export default function RecordsTimelineAndCalendar({
                             <textarea
                               value={editContent}
                               onChange={(e) => setEditContent(e.target.value)}
+                              onKeyDown={(e) => {
+                                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                                  e.preventDefault();
+                                  handleSaveEdit(note.id);
+                                } else if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  setEditingId(null);
+                                }
+                              }}
                               maxLength={MAX_NOTE_LENGTH}
                               rows={3}
                               className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 p-3 text-base sm:text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:border-sky-500"

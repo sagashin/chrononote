@@ -23,7 +23,7 @@ export const CATEGORIES: CategoryMeta[] = [
     label: '仕事',
     enLabel: 'Work',
     colorHex: '#38BDF8',
-    textClass: 'text-sky-400 dark:text-sky-400',
+    textClass: 'text-sky-600 dark:text-sky-400',
     barClass: 'bg-sky-500',
     dotColor: '#0EA5E9',
   },
@@ -32,7 +32,7 @@ export const CATEGORIES: CategoryMeta[] = [
     label: 'アイデア',
     enLabel: 'Ideas',
     colorHex: '#A78BFA',
-    textClass: 'text-violet-400 dark:text-violet-400',
+    textClass: 'text-violet-600 dark:text-violet-400',
     barClass: 'bg-violet-500',
     dotColor: '#8B5CF6',
   },
@@ -41,7 +41,7 @@ export const CATEGORIES: CategoryMeta[] = [
     label: '学習',
     enLabel: 'Learning',
     colorHex: '#34D399',
-    textClass: 'text-emerald-400 dark:text-emerald-400',
+    textClass: 'text-emerald-600 dark:text-emerald-400',
     barClass: 'bg-emerald-500',
     dotColor: '#10B981',
   },
@@ -50,7 +50,7 @@ export const CATEGORIES: CategoryMeta[] = [
     label: '健康',
     enLabel: 'Health',
     colorHex: '#F472B6',
-    textClass: 'text-pink-400 dark:text-pink-400',
+    textClass: 'text-pink-600 dark:text-pink-400',
     barClass: 'bg-pink-500',
     dotColor: '#EC4899',
   },
@@ -59,7 +59,7 @@ export const CATEGORIES: CategoryMeta[] = [
     label: '買い物',
     enLabel: 'Shopping',
     colorHex: '#FBBF24',
-    textClass: 'text-amber-400 dark:text-amber-400',
+    textClass: 'text-amber-600 dark:text-amber-400',
     barClass: 'bg-amber-500',
     dotColor: '#F59E0B',
   },
@@ -68,7 +68,7 @@ export const CATEGORIES: CategoryMeta[] = [
     label: '趣味',
     enLabel: 'Hobby',
     colorHex: '#FB923C',
-    textClass: 'text-orange-400 dark:text-orange-400',
+    textClass: 'text-orange-600 dark:text-orange-400',
     barClass: 'bg-orange-500',
     dotColor: '#F97316',
   },
@@ -77,7 +77,7 @@ export const CATEGORIES: CategoryMeta[] = [
     label: 'その他',
     enLabel: 'Other',
     colorHex: '#94A3B8',
-    textClass: 'text-slate-400 dark:text-slate-400',
+    textClass: 'text-slate-600 dark:text-slate-400',
     barClass: 'bg-slate-500',
     dotColor: '#64748B',
   },
@@ -183,6 +183,7 @@ const VALID_CATEGORY_IDS: CategoryId[] = [
 export function sanitizeNoteEntries(raw: unknown): NoteEntry[] {
   if (!Array.isArray(raw)) return [];
   const validEntries: NoteEntry[] = [];
+  const seenIds = new Set<string>();
 
   for (const item of raw) {
     if (!item || typeof item !== 'object') continue;
@@ -212,8 +213,15 @@ export function sanitizeNoteEntries(raw: unknown): NoteEntry[] {
         ? obj.timeStr
         : nowParts.timeStr;
 
+    let entryId =
+      typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : '';
+    while (!entryId || seenIds.has(entryId)) {
+      entryId = `note-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    }
+    seenIds.add(entryId);
+
     validEntries.push({
-      id: typeof obj.id === 'string' && obj.id ? obj.id : `note-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      id: entryId,
       content: content.slice(0, MAX_NOTE_LENGTH),
       category,
       tags,
@@ -419,16 +427,18 @@ export function inferCategoryAndTagsLocal(text: string): {
 
   for (const rule of rules) {
     let score = 0;
+    const ruleMatched: string[] = [];
     for (const kw of rule.keywords) {
       if (lower.includes(kw)) {
         score += 1;
-        matchedKeywords.push(kw.toUpperCase() === kw ? kw : kw);
+        ruleMatched.push(kw);
       }
     }
     if (score > bestScore) {
       bestScore = score;
       bestCategory = rule.category;
       selectedNote = rule.noteTemplate;
+      matchedKeywords = ruleMatched;
     }
   }
 
